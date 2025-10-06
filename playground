@@ -1,1 +1,332 @@
+{
+  "name": "MVP Transparent Expenses v0.2",
+  "nodes": [
+    {
+      "parameters": {
+        "values": {
+          "boolean": [],
+          "number": [],
+          "string": [
+            {"name": "PARENT_CHAT_ID", "value": "-1001234567890"},
+            {"name": "SPREADSHEET_PATH", "value": "/data/mvp_expenses.xlsx"},
+            {"name": "SHEET_NAME", "value": "Операции"}
+          ],
+          "multiOptions": [
+            {"name": "COMMITTEE_IDS", "value": ["111111111", "222222222"]}
+          ]
+        },
+        "options": {}
+      },
+      "id": "Env_Set",
+      "name": "Env (Set)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3,
+      "position": [80, 260]
+    },
+    {
+      "parameters": {
+        "updates": [
+          "message",
+          "callback_query"
+        ]
+      },
+      "id": "Tg_Trigger",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1,
+      "position": [80, 40],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "functionCode": "// Parse command and check role\nconst msg = $json.message || $json.edited_message || {};\nconst text = (msg.text || msg.caption || '').trim();\nconst chatId = (msg.chat && msg.chat.id) || $json.chat_id || null;\nconst fromId = (msg.from && msg.from.id) || null;\nconst env = $json.env || {};\n\n// bring in env from Set node via incoming data item merging in n8n\nconst parentChatId = item.PARENT_CHAT_ID || env.PARENT_CHAT_ID || '-1001234567890';\nconst committeeIds = (item.COMMITTEE_IDS || env.COMMITTEE_IDS || []).map(String);\n\nfunction isCommittee(id){ return committeeIds.includes(String(id)); }\n\nlet route = 'unknown';\nlet payload = { chatId, fromId, parentChatId };\n\nif (text.startsWith('/expense')) {\n  route = 'expense';\n  // Expected: /expense <sum> <category> <description...>\n  const parts = text.split(/\s+/);\n  parts.shift();\n  const sumRaw = (parts.shift() || '').replace(',', '.');\n  const amount = Number(sumRaw);\n  const category = (parts.shift() || '').trim();\n  const description = parts.join(' ').trim();\n  payload.amount = amount;\n  payload.category = category;\n  payload.description = description;\n  // Photo support via caption on same message\n  const photos = (msg.photo || []).sort((a,b)=> (a.file_size||0)-(b.file_size||0));\n  payload.file_id = photos.length ? photos[photos.length-1].file_id : (msg.document && msg.document.file_id) || null;\n  if (!isCommittee(fromId)) {\n    route = 'forbidden';\n  } else if (!amount || !category) {\n    route = 'bad_expense';\n  }\n}\nelse if (text.startsWith('/expenses')) {\n  route = 'expenses';\n}\nelse if (text.startsWith('/report') && /month/i.test(text)) {\n  route = 'report_month';\n}\n\nreturn [{ json: { route, payload } }];"
+      },
+      "id": "Fn_Parse",
+      "name": "Parse & Auth (Function)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [360, 40]
+    },
+    {
+      "parameters": {
+        "propertyName": "route",
+        "dataType": "string",
+        "value1": "expense",
+        "rules": {
+          "values": [
+            {"operation": "equal", "value2": "expense"},
+            {"operation": "equal", "value2": "expenses"},
+            {"operation": "equal", "value2": "report_month"},
+            {"operation": "equal", "value2": "bad_expense"},
+            {"operation": "equal", "value2": "forbidden"}
+          ]
+        }
+      },
+      "id": "Switch_Route",
+      "name": "Router (Switch)",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 2,
+      "position": [560, 40]
+    },
+
+    // === Branch A: /expense (committee) ===
+    {
+      "parameters": {
+        "functionCode": "// Build row for spreadsheet\nconst p = $json.payload;\nconst now = new Date();\nconst id = `${Date.now()}-${p.chatId}`;\nreturn [{ json: {\n  'ID операции': id,\n  'Дата': now.toISOString(),\n  'Тип операции': 'расход',\n  'Сумма': Number(p.amount || 0),\n  'Категория': p.category || 'Прочее',\n  'Описание': p.description || '',\n  'Ответственный': String(p.fromId || ''),\n  'Подтверждающий документ': p.file_id || '',\n  'Статус': 'approved',\n  'PublishedAt': now.toISOString(),\n  parentChatId: p.parentChatId\n}}];"
+      },
+      "id": "Fn_BuildRow",
+      "name": "Build Row (Function)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [760, -80]
+    },
+    {
+      "parameters": {
+        "operation": "append",
+        "sheetName": "={{$json[\"SHEET_NAME\"] || $item(0).$node[\"Env (Set)\"].json.SHEET_NAME}}",
+        "options": {},
+        "filePath": "/data/mvp_expenses.xlsx",
+        "data": "={{$json}}"
+      },
+      "id": "Sheet_Append",
+      "name": "Spreadsheet File (Append)",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 4,
+      "position": [980, -80]
+    },
+    {
+      "parameters": {
+        "chatId": "={{$json.parentChatId || $item(0).$node[\"Env (Set)\"].json.PARENT_CHAT_ID}}",
+        "text": "=💸 Расход: {{$json['Сумма']}} ₽ — {{$json['Категория']}}\n📅 {{new Date($json['Дата']).toLocaleDateString('ru-RU')}} | 👤 {{$json['Ответственный']}}\n{{$json['Описание'] ? ('\n📝 ' + $json['Описание']) : ''}}\n{{$json['Подтверждающий документ'] ? '\n🧾 Чек прикреплён к операции' : ''}}",
+        "additionalFields": {}
+      },
+      "id": "Tg_NotifyParents",
+      "name": "Telegram → Publish to Parents",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1180, -80],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{$json.payload.chatId}}",
+        "text": "✅ Расход добавлен и опубликован для родителей.",
+        "additionalFields": {}
+      },
+      "id": "Tg_Ack",
+      "name": "Telegram → Ack to Author",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1180, -260],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    },
+
+    // === Branch B: /expenses (public last N) ===
+    {
+      "parameters": {
+        "operation": "read",
+        "options": {
+          "rangeDefinition": "sheetName",
+          "readAsString": true
+        },
+        "sheetName": "={{$item(0).$node['Env (Set)'].json.SHEET_NAME}}",
+        "filePath": "={{$item(0).$node['Env (Set)'].json.SPREADSHEET_PATH}}"
+      },
+      "id": "Sheet_Read_All",
+      "name": "Spreadsheet File (Read All)",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 4,
+      "position": [760, 120]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Filter last 10 approved expenses and format\nconst rows = items.map(i=>i.json);\nconst expenses = rows.filter(r => (r['Тип операции']||'').toLowerCase() === 'расход' && String(r['Статус']||'').toLowerCase() === 'approved');\nexpenses.sort((a,b)=> new Date(b['Дата']) - new Date(a['Дата']));\nconst last = expenses.slice(0,10);\nconst lines = last.map(r => `📅 ${new Date(r['Дата']).toLocaleDateString('ru-RU')} — ${r['Категория']} — ${Number(r['Сумма']||0).toLocaleString('ru-RU')} ₽${r['Подтверждающий документ']?' — 🧾 чек':''}`);\nreturn [{ json: { text: lines.length? lines.join('\n') : 'Расходы отсутствуют' } }];"
+      },
+      "id": "Fn_Format_Expenses",
+      "name": "Format /expenses (Function)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [980, 120]
+    },
+    {
+      "parameters": {
+        "chatId": "={{$json.payload.chatId}}",
+        "text": "={{$json.text}}",
+        "additionalFields": {}
+      },
+      "id": "Tg_Send_Expenses",
+      "name": "Telegram → Send /expenses",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1180, 120],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    },
+
+    // === Branch C: /report month ===
+    {
+      "parameters": {
+        "operation": "read",
+        "options": {
+          "rangeDefinition": "sheetName",
+          "readAsString": true
+        },
+        "sheetName": "={{$item(0).$node['Env (Set)'].json.SHEET_NAME}}",
+        "filePath": "={{$item(0).$node['Env (Set)'].json.SPREADSHEET_PATH}}"
+      },
+      "id": "Sheet_Read_For_Month",
+      "name": "Read for Month",
+      "type": "n8n-nodes-base.spreadsheetFile",
+      "typeVersion": 4,
+      "position": [760, 320]
+    },
+    {
+      "parameters": {
+        "functionCode": "// Month report for approved expenses\nconst rows = items.map(i=>i.json);\nconst now = new Date();\nconst y = now.getFullYear();\nconst m = now.getMonth(); // 0-based\nconst start = new Date(y, m, 1);\nconst end = new Date(y, m+1, 1);\n\nconst inMonth = rows.filter(r => {\n  const d = new Date(r['Дата']);\n  return d >= start && d < end && (r['Тип операции']||'').toLowerCase()==='расход' && String(r['Статус']||'').toLowerCase()==='approved';\n});\nconst total = inMonth.reduce((s,r)=> s + Number(r['Сумма']||0), 0);\n// group by category\nconst byCat = {};\nfor (const r of inMonth){\n  const c = r['Категория']||'Прочее';\n  byCat[c] = (byCat[c]||0) + Number(r['Сумма']||0);\n}\nconst catLines = Object.entries(byCat).sort((a,b)=> b[1]-a[1]).map(([c,v])=> `• ${c}: ${v.toLocaleString('ru-RU')} ₽`);\nconst text = [`Отчёт за ${start.toLocaleDateString('ru-RU', { month:'long', year:'numeric' })}`, `Итого расходов: ${total.toLocaleString('ru-RU')} ₽`, '', ...catLines];\nreturn [{ json: { text: text.join('\n') } }];"
+      },
+      "id": "Fn_Format_Month",
+      "name": "Format Month (Function)",
+      "type": "n8n-nodes-base.function",
+      "typeVersion": 2,
+      "position": [980, 320]
+    },
+    {
+      "parameters": {
+        "chatId": "={{$json.payload.chatId}}",
+        "text": "={{$json.text}}",
+        "additionalFields": {}
+      },
+      "id": "Tg_Send_Report",
+      "name": "Telegram → Send /report month",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1180, 320],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    },
+
+    // === Branch D: Bad/Forbidden ===
+    {
+      "parameters": {
+        "chatId": "={{$json.payload.chatId}}",
+        "text": "❌ Команда доступна только членам родкомитета.",
+        "additionalFields": {}
+      },
+      "id": "Tg_Forbidden",
+      "name": "Telegram → Forbidden",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [760, -260],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "chatId": "={{$json.payload.chatId}}",
+        "text": "⚠️ Формат: /expense <сумма> <категория> <описание>. Например: /expense 2850 Канцтовары Папки и клей",
+        "additionalFields": {}
+      },
+      "id": "Tg_BadExpense",
+      "name": "Telegram → Bad /expense",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [980, -260],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram API"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Env (Set)": {
+      "main": [
+        [ { "node": "Parse & Auth (Function)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Telegram Trigger": {
+      "main": [
+        [ { "node": "Parse & Auth (Function)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Parse & Auth (Function)": {
+      "main": [
+        [ { "node": "Router (Switch)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Router (Switch)": {
+      "main": [
+        [ { "node": "Build Row (Function)", "type": "main", "index": 0 } ],
+        [ { "node": "Spreadsheet File (Read All)", "type": "main", "index": 0 } ],
+        [ { "node": "Read for Month", "type": "main", "index": 0 } ],
+        [ { "node": "Telegram → Bad /expense", "type": "main", "index": 0 } ],
+        [ { "node": "Telegram → Forbidden", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Build Row (Function)": {
+      "main": [
+        [ { "node": "Spreadsheet File (Append)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Spreadsheet File (Append)": {
+      "main": [
+        [ { "node": "Telegram → Publish to Parents", "type": "main", "index": 0 }, { "node": "Telegram → Ack to Author", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Spreadsheet File (Read All)": {
+      "main": [
+        [ { "node": "Format /expenses (Function)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Format /expenses (Function)": {
+      "main": [
+        [ { "node": "Telegram → Send /expenses", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Read for Month": {
+      "main": [
+        [ { "node": "Format Month (Function)", "type": "main", "index": 0 } ]
+      ]
+    },
+    "Format Month (Function)": {
+      "main": [
+        [ { "node": "Telegram → Send /report month", "type": "main", "index": 0 } ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "version": 2
+}
 
